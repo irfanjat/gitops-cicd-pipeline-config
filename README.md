@@ -1,186 +1,124 @@
 # gitops-cicd-pipeline-config
 
-> The GitOps configuration repository for [gitops-cicd-pipeline](https://github.com/irfanjat/gitops-cicd-pipeline).
-> This repo is the **single source of truth** for the Kubernetes cluster state.
-> ArgoCD watches this repo and ensures the cluster always matches what is defined here.
+> Kubernetes manifests and the ArgoCD `Application` for [gitops-cicd-pipeline](https://github.com/irfanjat/gitops-cicd-pipeline). This repository is the source of truth for the `myapp` cluster state.
 
----
+## Overview
 
-## What This Repo Is
+The CI pipeline in the application repository does not deploy with `kubectl`. It updates the image tag in `k8s/deployment.yaml` here, then ArgoCD reconciles the cluster to match this repository. Replica counts, resource limits, probes and service settings are also managed from this repository.
 
-In a GitOps workflow, the cluster state is never changed manually with `kubectl apply`.
-Instead, all changes go through Git — this repo is that Git source.
+`github-actions[bot]` normally writes the image tag; other manifest changes can be made by hand and will be picked up by ArgoCD.
 
-**The rule is simple:**
-- Want to deploy a new version? CI updates `deployment.yaml` here automatically.
-- Want to change replicas? Edit `deployment.yaml` here and push.
-- Want to roll back? Revert a commit here. ArgoCD does the rest.
+## Architecture
 
-This repo is written to by the CI pipeline in `gitops-cicd-pipeline` — a `github-actions[bot]`
-commit appears here after every successful build, updating the Docker image tag to the new commit SHA.
-
----
-
-## How It Fits Into the Pipeline
-
+```mermaid
+flowchart LR
+    App[gitops-cicd-pipeline<br/>application repo] -->|CI builds image| GHCR[(GHCR<br/>ghcr.io/irfanjat/myapp)]
+    App -->|update-config job commits SHA| Deploy[k8s/deployment.yaml]
+    Deploy --> Git[(this repository)]
+    Git -->|watch / sync| Argo[ArgoCD Application<br/>myapp]
+    Argo --> K8s[Kubernetes<br/>namespace: myapp]
+    GHCR -->|image pull| K8s
+    Svc[k8s/service.yaml<br/>ClusterIP :80] --> K8s
 ```
-gitops-cicd-pipeline (app repo)          gitops-cicd-pipeline-config (this repo)
-─────────────────────────────────        ────────────────────────────────────────
-Developer pushes code                         
-        │                                          
-        ▼                                          
-GitHub Actions CI runs                            
-  - pytest tests                                  
-  - Docker build + push to GHCR                   
-  - Updates deployment.yaml  ──────────────►  k8s/deployment.yaml
-    with new image SHA                            (image tag updated by bot)
-                                                       │
-                                                       ▼
-                                              ArgoCD detects change
-                                              Syncs cluster to match
-                                                       │
-                                                       ▼
-                                              Rolling deployment
-                                              on Kubernetes cluster
-```
-
----
 
 ## Repository Structure
 
-```
+```text
 gitops-cicd-pipeline-config/
-├── k8s/
-│   ├── namespace.yaml      ← creates the myapp namespace
-│   ├── deployment.yaml     ← 2 replicas, resource limits, health probes
-│   └── service.yaml        ← ClusterIP service, port 80 → container 5000
-└── argocd-app.yaml         ← ArgoCD Application manifest
+├── argocd-app.yaml        # ArgoCD Application: this repo + k8s/ -> namespace myapp
+└── k8s/
+    ├── namespace.yaml     # namespace: myapp
+    ├── deployment.yaml    # 2 replicas, probes, resource requests/limits
+    └── service.yaml       # ClusterIP, port 80 -> containerPort 5000
 ```
 
----
+## Manifests
 
-## Kubernetes Manifests
+| File | Contents |
+|------|----------|
+| `argocd-app.yaml` | ArgoCD Application pointing at this repository's `k8s/` directory, destination namespace `myapp`, automated sync with `prune` and `selfHeal`, `CreateNamespace=true` |
+| `k8s/namespace.yaml` | Namespace `myapp` |
+| `k8s/deployment.yaml` | Deployment `myapp`, 2 replicas, image `ghcr.io/irfanjat/myapp:<sha>`, container port 5000, CPU/memory requests and limits, readiness and liveness probes on `/health` |
+| `k8s/service.yaml` | Service `myapp-service`, `ClusterIP`, port 80 to target port 5000 |
 
-### namespace.yaml
-Creates an isolated namespace `myapp` inside the cluster.
-All application resources (pods, services) live inside this namespace.
+## Deployment Flow
 
-```yaml
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: myapp
-```
+1. A commit lands in `gitops-cicd-pipeline` on `main`.
+2. CI tests, builds `ghcr.io/irfanjat/myapp:<full-sha>`, and pushes it.
+3. The `update-config` job rewrites the image line here and pushes a bot commit.
+4. ArgoCD notices the new commit and applies the manifests.
+5. Kubernetes rolls out the new pods after the readiness probe passes.
 
-### deployment.yaml
-The most important file. Defines how the app runs on the cluster.
+Manual configuration changes follow the same path: commit and push, then let ArgoCD sync.
 
-Key settings:
-- `replicas: 2` — two pods run at all times for availability
-- `image: ghcr.io/irfanjat/gitops-cicd-pipeline:<SHA>` — updated automatically by CI
-- `readinessProbe` — pod only receives traffic after `/health` returns 200
-- `livenessProbe` — pod is restarted if `/health` fails after startup
-- `resources.requests/limits` — prevents any single pod from consuming all node resources
-
-### service.yaml
-A `ClusterIP` service that load-balances traffic across the 2 running pods.
-Maps port 80 on the service to port 5000 on the container.
-
-### argocd-app.yaml
-The ArgoCD Application manifest. Tells ArgoCD:
-- **Where to look:** this repo, `k8s/` folder, HEAD of main branch
-- **Where to deploy:** `https://kubernetes.default.svc`, namespace `myapp`
-- **How to sync:** automated with `prune: true` and `selfHeal: true`
-
----
-
-## ArgoCD Sync Policy Explained
-
-| Setting | Value | What it does |
-|---------|-------|-------------|
-| `automated` | enabled | ArgoCD syncs without manual trigger |
-| `prune` | true | Deletes cluster resources removed from Git |
-| `selfHeal` | true | Reverts any manual `kubectl` changes back to Git state |
-| `CreateNamespace` | true | Creates `myapp` namespace if it doesn't exist |
-
-**selfHeal in practice:** If someone runs `kubectl scale deployment myapp --replicas=5`,
-ArgoCD will detect the drift and revert to `replicas: 2` (as defined here) within minutes.
-Git is always the authority — not the person with `kubectl` access.
-
----
-
-## How Deployments Work
-
-### Automatic (normal flow)
-1. Developer pushes code to `gitops-cicd-pipeline`
-2. CI tests pass, Docker image builds with new commit SHA
-3. `github-actions[bot]` commits a new image tag to this repo:
-   ```
-   ci: update image tag to a2daf83faa2a509d72cb8a5b3a11ddb012ff20c7
-   ```
-4. ArgoCD detects the commit, applies the updated `deployment.yaml`
-5. Kubernetes performs a rolling update — zero downtime
-
-### Manual config change (e.g. scaling up)
 ```bash
-# Edit deployment.yaml — change replicas: 2 to replicas: 3
+# Example: scale to three replicas
+$EDITOR k8s/deployment.yaml   # replicas: 2 -> 3
 git add k8s/deployment.yaml
-git commit -m "chore: scale replicas to 3"
+git commit -m "chore: scale myapp to 3 replicas"
 git push origin main
-# ArgoCD syncs automatically — no kubectl needed
 ```
 
-### Rollback
-```bash
-# Find the commit you want to roll back to
-git log --oneline
+Rollback is a Git revert:
 
-# Revert the bad commit
+```bash
+git log --oneline
 git revert <commit-sha>
 git push origin main
-# ArgoCD syncs to the reverted state — previous image tag is restored
 ```
 
----
+## Prerequisites
 
-## Current Deployment Status
+- A Kubernetes cluster reachable through `kubectl`
+- ArgoCD installed in the cluster
+- The container image must be pullable by the cluster (GHCR package visibility/permissions)
+- No credentials are stored in this repository; the application repository holds `CONFIG_REPO_PAT` as a GitHub Actions secret
+
+## Verification
+
+```bash
+# Parse/validate manifests locally
+kubectl apply --dry-run=client -f k8s/
+
+# Apply the ArgoCD Application, or let an existing ArgoCD instance manage it
+kubectl apply -f argocd-app.yaml
+
+# Check reconciliation
+kubectl get application -n argocd myapp
+kubectl get deploy,pods,svc -n myapp
+```
+
+If ArgoCD is installed with the CLI available:
+
+```bash
+argocd app get myapp
+argocd app sync myapp
+```
+
+## Current Configuration
 
 | Property | Value |
 |----------|-------|
-| Application | myapp — Flask API |
-| Namespace | myapp |
+| Application / namespace | `myapp` / `myapp` |
 | Replicas | 2 |
-| Registry | ghcr.io/irfanjat/gitops-cicd-pipeline |
-| Image tag | Updated automatically on every CI run |
-| Cluster | kind (local) |
-| ArgoCD version | v3.3.4 |
+| Image | `ghcr.io/irfanjat/myapp`, tag updated to the CI commit SHA |
+| Service | `myapp-service`, ClusterIP, 80 -> 5000 |
+| Sync policy | automated, `prune: true`, `selfHeal: true`, `CreateNamespace=true` |
 
----
+## Limitations
+
+- This repository does not install ArgoCD or create the cluster.
+- The initial `deployment.yaml` image tag is a previously published SHA; if that image is not available, push to the application repository so CI publishes a fresh tag.
+- The ArgoCD sync interval is controlled by the ArgoCD installation, not by this repository.
+- No Kustomize or Helm layer is used; manifests are plain YAML.
 
 ## Related Repository
 
 | Repo | Purpose |
 |------|---------|
-| [gitops-cicd-pipeline](https://github.com/irfanjat/gitops-cicd-pipeline) | Application source code, Dockerfile, tests, GitHub Actions CI pipeline |
-| **gitops-cicd-pipeline-config** (this repo) | Kubernetes manifests, ArgoCD config — cluster source of truth |
-
----
-
-## Why a Separate Config Repo?
-
-Most beginners put everything in one repo. Here is why that is wrong at scale:
-
-1. **No unnecessary rebuilds** — changing replica count should not trigger a Docker build
-2. **Clean audit log** — every change to the cluster is a Git commit. Who changed what, when, and why
-3. **Separation of concerns** — developers own the app repo, platform team owns the config repo
-4. **No CI loop** — if the config repo was the same as the app repo, the bot commit would trigger CI infinitely
-5. **RBAC friendly** — you can give developers write access to the app repo without giving them cluster config access
-
----
+| [gitops-cicd-pipeline](https://github.com/irfanjat/gitops-cicd-pipeline) | Application source, Dockerfile, tests, GitHub Actions CI |
+| **gitops-cicd-pipeline-config** (this repo) | Kubernetes manifests and ArgoCD Application |
 
 ## Author
 
-**Irfan Jat** — CS student building production-grade DevOps infrastructure.
-
-[![App Repo](https://img.shields.io/badge/App_Repo-gitops--cicd--pipeline-185FA5?logo=github)](https://github.com/irfanjat/gitops-cicd-pipeline)
-[![GitHub](https://img.shields.io/badge/GitHub-irfanjat-181717?logo=github)](https://github.com/irfanjat)
+Irfan Ali — [github.com/irfanjat](https://github.com/irfanjat)
