@@ -15,7 +15,7 @@ spec:
     spec:
       containers:
         - name: myapp
-          image: ghcr.io/irfanjat/myapp:932b02916d2d384203996aeec645df75ffd25f35
+          image: ghcr.io/irfanjat/myapp:911692a9c5e0a1992c23297cb73ccdbafd6d0a8c
           ports:
             - containerPort: 5000
           resources:
